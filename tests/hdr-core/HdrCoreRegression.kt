@@ -417,7 +417,7 @@ private fun brightness(noCurve: Boolean, cap: Float) {
     Config.ratioMax = cap
     set("capCache", cap)
     if (!noCurve) set("displayConfig", Curve())
-    val param = XpHook.MethodHookParam(Any(), arrayOf(0.1f, 0.1f))
+    val param = XpHook.MethodHookParam(Dev(), arrayOf(0.1f, 0.1f))
     (get("brightnessHook") as XpHook).beforeHookedMethod(param)
     val actual = param.args[0] as Float
     val expected = if (noCurve) 0.1f else 0.1f * (cap + (1f - cap) * 0.1f)
@@ -792,6 +792,43 @@ private fun colorosExitPipeline(variant: String) {
     check(controller.calls == calls) { "Settled exit kept requesting accelerated power updates" }
 }
 
+private fun aospPrimaryRouting() {
+    val primary = Dev()
+    val secondary = Dev(false)
+    set("displayConfig", Curve())
+    set("aospDev", primary)
+    set("aospSdr", 0.5f)
+    val request = XpHook.MethodHookParam(secondary, arrayOf(2, 0.1f, 0.1f))
+    call("onAospRequestState", request)
+    check(get("aospDev") === primary && get("aospSdr") == 0.5f && request.args[1] == 0.1f)
+    val hook = get("brightnessHook") as XpHook
+    for (receiver in listOf(secondary, Any())) {
+        val param = XpHook.MethodHookParam(receiver, arrayOf(0.1f, 0.1f))
+        hook.beforeHookedMethod(param)
+        check(param.args[0] == 0.1f) { "Non-primary brightness was rewritten" }
+        check(call("localDeviceOf", receiver) == null) { "Non-primary receiver resolved to a device" }
+    }
+    class Inner(@JvmField val thisDevice: Dev)
+    check(call("localDeviceOf", primary) === primary)
+    check(call("localDeviceOf", Inner(primary)) === primary)
+    check(call("localDeviceOf", Inner(secondary)) == null)
+    check(call("isPrimaryLocalDevice", Dpc(0)) == true)
+    check(call("isPrimaryLocalDevice", Dpc(5)) == false)
+    check(call("isPrimaryHdrDriver", Any()) == false)
+    check(call("isPrimaryLocalDevice", Any()) == false)
+}
+
+private fun sfDataspace() {
+    val pattern = get("HDR_DATASPACE_RE") as Regex
+    check(!pattern.containsMatchIn("supported color modes: BT2020_PQ, BT2020_HLG"))
+    check(!pattern.containsMatchIn("dataspace=V0_SRGB supported=BT2020_PQ"))
+    check(!pattern.containsMatchIn("dataspace=0x18800000"))
+    check(!pattern.containsMatchIn("dataspace=0x8c60000"))
+    for (space in listOf("BT2020_ITU_PQ", "BT2020_HLG", "DISPLAY_P3_PQ", "0x188a0000", "0x9c60000", "0x0a060000", "0x12060000")) {
+        check(pattern.containsMatchIn("isVisible=true dataspace=$space hdr metadata types=0")) { space }
+    }
+}
+
 private fun colorosPrimaryRouting() {
     set("aospMode", false)
     set("nativeDriver", true)
@@ -975,6 +1012,10 @@ private fun windowExitRecheck() {
     cached()
     Xp.invokeAfter(Wms::class.java, "removeWindow", service, session, client)
     check(!windows.contains(client) && get("hdrMetaCache") == null) { "Removed HDR window left cached evidence alive" }
+    Xp.invokeAfter(Wms::class.java, "relayoutWindow", service, session, client, 42, Attributes(true), 0, 0, 0)
+    check(windows.single() === client) { "Window sequence number was mistaken for a client" }
+    Xp.invokeAfter(Wms::class.java, "removeWindow", service, session, client)
+    check(windows.isEmpty())
 }
 
 private fun colorosExitFinalSampleRace(beforeArm: Boolean) {
@@ -1086,6 +1127,8 @@ fun main(args: Array<String>) {
         "coloros_exit_setter_retry" -> colorosExitPipeline("setter_failure")
         "coloros_exit_sticky_zero_rates" -> colorosExitPipeline("later_override")
         "coloros_primary_routing" -> colorosPrimaryRouting()
+        "aosp_primary_routing" -> aospPrimaryRouting()
+        "sf_dataspace" -> sfDataspace()
         "coloros_exit_nan_timeout" -> colorosExitRecovery("nan")
         "coloros_exit_new_generation" -> colorosExitRecovery("generation")
         "media_exit_recheck" -> mediaRecheck(false)

@@ -67,7 +67,9 @@ object SettingsProviderHook {
             return false
         }
 
-        var hookedAny = false
+        var mutateCount = 0
+        var checkCount = 0
+        var enforceCount = 0
 
         // 1) 识别「本模块正在写白名单键」的调用，并仅放行同一调用栈的权限校验
         try {
@@ -93,28 +95,26 @@ object SettingsProviderHook {
                     if (depth <= 1) sModuleWriteDepth.remove() else sModuleWriteDepth.set(depth - 1)
                 }
             })
-            if (mutateHooks.isNotEmpty()) hookedAny = true
-            else Xp.log("$TAG: mutateSystemSetting not found")
-
+            mutateCount = mutateHooks.size
+        } catch (t: Throwable) {
+            Xp.log("$TAG: hook mutateSystemSetting failed: " + t.message)
+        }
+        try {
             val checkHooks = Xp.hookAllMethods(
                 android.provider.Settings::class.java,
                 "checkAndNoteWriteSettingsOperation",
                 object : XpHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if ((sModuleWriteDepth.get() ?: 0) <= 0) return
-                        // checkAndNoteWriteSettingsOperation 的参数含 callingPackage，
-                        // 但不含 setting key：除栈标记外再核一次调用方，避免同线程
-                        // 嵌套的其他调用借用本模块的放行标记。
-                        // AOSP15 的两个重载里 callingPackage 都是 args[2]。
+                        // 只核对调用包名，其他字符串参数不能作为身份依据。
                         val pkg = param.args.getOrNull(2) as? String ?: return
                         if (MODULE_PACKAGES.contains(pkg)) param.result = true
                     }
                 }
             )
-            if (checkHooks.isNotEmpty()) hookedAny = true
-            else Xp.log("$TAG: checkAndNoteWriteSettingsOperation not found")
+            checkCount = checkHooks.size
         } catch (t: Throwable) {
-            Xp.log("$TAG: hook mutateSystemSetting failed: " + t.message)
+            Xp.log("$TAG: hook checkAndNoteWriteSettingsOperation failed: " + t.message)
         }
 
         // 2) 部分 ROM 会在这里直接抛异常拒绝普通应用改系统设置；
@@ -132,13 +132,18 @@ object SettingsProviderHook {
                     }
                 }
             )
-            if (enforceHooks.isNotEmpty()) hookedAny = true
-            else Xp.log("$TAG: enforceRestrictedSystemSettingsMutationForCallingPackage not found")
+            enforceCount = enforceHooks.size
         } catch (t: Throwable) {
             Xp.log("$TAG: hook enforceRestrictedSystemSettingsMutation failed: " + t.message)
         }
 
-        if (hookedAny) Xp.log("$TAG: initialized (module-only whitelist writes)")
+        val hookedAny = mutateCount > 0 || checkCount > 0 || enforceCount > 0
+        val status = when {
+            !hookedAny -> "none"
+            mutateCount == 0 || checkCount == 0 || enforceCount == 0 -> "partial"
+            else -> "all"
+        }
+        Xp.log("$TAG: hooks=$status [mutate=$mutateCount check=$checkCount enforce=$enforceCount]")
         return hookedAny
     }
 }

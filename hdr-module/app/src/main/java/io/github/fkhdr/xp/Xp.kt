@@ -98,16 +98,22 @@ object Xp {
     }
 
     /**
-     * 先查本类，本类没有同名方法再往父类找（对齐 hookAllMethods 的行为，
-     * 但不会把被子类 override 的父类方法重复挂一遍）。
+     * 沿继承链收集所有同名方法，按参数签名去重（子类 override 优先，不漏挂父类重载，
+     * 同时跳过编译器生成的 bridge 方法）。
      */
     private fun methodsByName(cls: Class<*>, name: String): List<Method> {
+        val result = ArrayList<Method>(2)
+        val seen = HashSet<List<Class<*>>>()
         var c: Class<*>? = cls
         while (c != null && c != Any::class.java) {
-            val found = c.declaredMethods.filter { it.name == name }
-            if (found.isNotEmpty()) return found
+            for (m in c.declaredMethods) {
+                if (m.name != name || m.isBridge) continue
+                if (seen.add(m.parameterTypes.asList())) {
+                    result.add(m)
+                }
+            }
             c = c.superclass
         }
-        return emptyList()
+        return result
     }
 }

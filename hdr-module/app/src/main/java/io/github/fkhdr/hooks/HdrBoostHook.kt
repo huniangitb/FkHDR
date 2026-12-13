@@ -683,8 +683,9 @@ object HdrBoostHook {
     private fun isPrimaryHdrDriver(driver: Any?): Boolean {
         if (driver == null) return false
         if (driver === hdrEnhance) return true
+        val field = findFieldUp(driver.javaClass, "mDpcWrapper") ?: return isPrimaryDisplayObject(driver)
         return try {
-            val wrapper = XpHelpers.getObjectField(driver, "mDpcWrapper") ?: return false
+            val wrapper = field.get(driver) ?: return false
             XpHelpers.callMethod(wrapper, "getDisplayId") == 0
         } catch (_: Throwable) {
             false
@@ -1159,7 +1160,7 @@ object HdrBoostHook {
 
                 override fun afterHookedMethod(param: MethodHookParam) {
                     hookInnerDynamic(param.result)
-                    if (!enabled()) return
+                    if (!enabled() || !isPrimaryLocalDevice(param.thisObject)) return
                     aospDev = param.thisObject
                 }
             })
@@ -1167,7 +1168,7 @@ object HdrBoostHook {
                 // 退路：构造器
                 Xp.hookAllConstructors(cls, object : XpHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        if (!enabled()) return
+                        if (!enabled() || !isPrimaryLocalDevice(param.thisObject)) return
                         aospDev = param.thisObject
                     }
                 })
@@ -1214,7 +1215,7 @@ object HdrBoostHook {
             if (sdr.isNaN() || sdr <= 0f) return
             val cur = args[0] as? Float ?: return
             // 已有 HDR 目标时保持原值；曲线或量纲不可信时也不能用峰值绕过上游保护。
-            if (cur > sdr * 1.001f) return
+            if (cur > sdr * 1.001f || localDeviceOf(param.thisObject) == null) return
             val target = aospBoostTarget(sdr)
             if (!target.isFinite() || target <= sdr) return
             args[0] = target
@@ -1281,6 +1282,7 @@ object HdrBoostHook {
      */
     private fun onAospRequestState(param: MethodHookParam) {
         if (!aospMode || !enabled()) return
+        if (!isPrimaryLocalDevice(param.thisObject)) return
         val a = param.args
         if (a.size < 3) return
         val st = a[0] as? Int ?: return
@@ -1725,10 +1727,14 @@ object HdrBoostHook {
         }
     }
 
-    private fun isPrimaryLocalDevice(device: Any?): Boolean = try {
-        device != null && XpHelpers.getBooleanField(device, "mIsFirstDisplay")
-    } catch (_: Throwable) {
-        false
+    private fun isPrimaryLocalDevice(device: Any?): Boolean {
+        if (device == null) return false
+        val first = findFieldUp(device.javaClass, "mIsFirstDisplay") ?: return isPrimaryDisplayObject(device)
+        return try {
+            first.getBoolean(device)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun hookAppliedRatioObserver(classLoader: ClassLoader): Int {
@@ -1739,10 +1745,7 @@ object HdrBoostHook {
                 val ownedHdrSession = hdrOn &&
                     ((nativeDriver && hdrEnhance != null) || publishedNit.isFinite())
                 if (!enabled() && !ownedHdrSession && !nativeRestorePending && !colorExitArmed(now)) return
-                val obj = param.thisObject ?: return
-                // 不能使用 localDeviceOf 的缓存兜底：未知 inner 不能冒充主屏。
-                val dev = if (findFieldUp(obj.javaClass, "mCurrentHdrSdrRatio") != null) obj else outerOf(obj)
-                if (!isPrimaryLocalDevice(dev)) return
+                val dev = localDeviceOf(param.thisObject) ?: return
                 val nits = param.args.getOrNull(0) as? Float ?: return
                 val sdr = param.args.getOrNull(1) as? Float ?: return
                 if (!nits.isFinite() || nits < 0f || !sdr.isFinite() || sdr <= 0f) return
@@ -1764,17 +1767,27 @@ object HdrBoostHook {
         return count
     }
 
+    private fun updateSdrDimming(active: Boolean) {
+        // 恢复只依赖 SdrDimmer 已记录的图层，不能因窗口列表暂时不可读而跳过。
+        val windows = if (active) collectSdrWindows() ?: return else emptyList()
+        SdrDimmer.update(active, sdrDimRatio(), windows)
+    }
+
     /**
      * 当前所有窗口：（WindowState, 该窗口自己是不是画 HDR）。
-     * relayoutWindow 的 args[1] 是 IWindow 代理、拿不到 SurfaceControl，所以直接读 mWindowMap。
+     * relayoutWindow 的 IWindow 代理拿不到 SurfaceControl，所以直接读 mWindowMap。
+     * 返回 null 表示并发修改/读取失败，调用方应跳过本轮更新以避免 SDR 压暗闪烁。
      */
-    private fun collectSdrWindows(): List<Pair<Any, Boolean>> {
+    private fun collectSdrWindows(): List<Pair<Any, Boolean>>? {
         val w = wms ?: return emptyList()
         return try {
-            val map = XpHelpers.getObjectField(w, "mWindowMap") as? Map<*, *> ?: return emptyList()
-            val out = ArrayList<Pair<Any, Boolean>>(map.size)
+            val map = XpHelpers.getObjectField(w, "mWindowMap") as? Map<*, *> ?: return null
+            val snapshot = ArrayList<Any>(map.size)
             for (v in map.values) {
-                val win = v ?: continue
+                if (v != null) snapshot.add(v)
+            }
+            val out = ArrayList<Pair<Any, Boolean>>(snapshot.size)
+            for (win in snapshot) {
                 val selfHdr = try {
                     val attrs = XpHelpers.getObjectField(win, "mAttrs")
                     (XpHelpers.callMethod(attrs, "getColorMode") as? Int ?: 0) == COLOR_MODE_HDR
@@ -1784,8 +1797,9 @@ object HdrBoostHook {
                 out.add(win to selfHdr)
             }
             out
-        } catch (_: Throwable) {
-            emptyList()
+        } catch (t: Throwable) {
+            logEvery("winmap", 5000L) { "$TAG: collectSdrWindows skipped (concurrent/error): " + t.javaClass.simpleName }
+            null
         }
     }
 
@@ -2030,8 +2044,9 @@ object HdrBoostHook {
 
     private fun localDeviceOf(objOrNull: Any?): Any? {
         val obj = objOrNull ?: return null
-        if (findFieldUp(obj.javaClass, "mCurrentHdrSdrRatio") != null) return obj
-        return outerOf(obj) ?: aospDev
+        // 回调可能来自另一块屏幕，不能用上次捕获的 aospDev 猜测归属。
+        val dev = if (findFieldUp(obj.javaClass, "mCurrentHdrSdrRatio") != null) obj else outerOf(obj)
+        return dev?.takeIf { isPrimaryLocalDevice(it) }
     }
 
     private fun adapterOf(dev: Any): Any? {
@@ -2213,7 +2228,7 @@ object HdrBoostHook {
                 if (!enabled()) return
                 try {
                     val dev = param.thisObject ?: return
-                    if (!aospMode && !isPrimaryLocalDevice(dev)) return
+                    if (!isPrimaryLocalDevice(dev)) return
                     // 先缓存设备实例：ColorOS 走的是厂商私有驱动，hookAospLocalDisplay
                     // 那条捕获路径不会执行，退场时就没有对象可写比值。
                     if (aospDev !== dev) aospDev = dev
@@ -2463,59 +2478,12 @@ object HdrBoostHook {
     }
 
     private fun ratioHandlerClasses(cl: ClassLoader): List<Class<*>> {
-        val out = ArrayList<Class<*>>()
-        val device = try {
-            XpHelpers.findClass("com.android.server.display.LocalDisplayAdapter" + D + "LocalDisplayDevice", cl)
-        } catch (_: Throwable) {
-            null
-        }
-        if (device != null) {
-            out.add(device)
-            try {
-                out.addAll(device.declaredClasses.toList())
-            } catch (_: Throwable) {
-            }
-        }
-        for (i in 1..16) {
-            try {
-                out.add(
-                    XpHelpers.findClass(
-                        "com.android.server.display.LocalDisplayAdapter" + D + "LocalDisplayDevice" + D + i, cl
-                    )
-                )
-            } catch (_: Throwable) {
-            }
-        }
         val F = java.lang.Float.TYPE
-        return out.distinct().filter { hasMethod(it, "handleHdrSdrNitsChanged", F, F) }
+        return localDisplayCandidates(cl).filter { hasMethod(it, "handleHdrSdrNitsChanged", F, F) }
     }
 
-    private fun brightnessCandidates(cl: ClassLoader): List<Class<*>> {
-        val out = ArrayList<Class<*>>()
-        val device = try {
-            XpHelpers.findClass("com.android.server.display.LocalDisplayAdapter" + D + "LocalDisplayDevice", cl)
-        } catch (_: Throwable) {
-            null
-        }
-        if (device != null) {
-            out.add(device)
-            try {
-                out.addAll(device.declaredClasses.toList())
-            } catch (_: Throwable) {
-            }
-        }
-        for (i in 1..16) {
-            try {
-                out.add(
-                    XpHelpers.findClass(
-                        "com.android.server.display.LocalDisplayAdapter" + D + "LocalDisplayDevice" + D + i, cl
-                    )
-                )
-            } catch (_: Throwable) {
-            }
-        }
-        return out.distinct().filter { hasMethodAny(it, "setDisplayBrightness") }
-    }
+    private fun brightnessCandidates(cl: ClassLoader): List<Class<*>> =
+        localDisplayCandidates(cl).filter { hasMethodAny(it, "setDisplayBrightness") }
 
     @Volatile private var splineProxy: Any? = null
     @Volatile private var splineField: java.lang.reflect.Field? = null
@@ -2610,11 +2578,12 @@ object HdrBoostHook {
         )
         Xp.hookAllConstructors(cls, object : XpHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                hbmCtl = param.thisObject
-                logEvery("hbmctl", 60000L) { "$TAG: HBM controller captured" }
+                val self = param.thisObject ?: return
+                if (!isPrimaryDisplayObject(self)) return
+                hbmCtl = self
+                logEvery("hbmctl", 60000L) { "$TAG: primary HBM controller captured" }
             }
-        })
-        true
+        }).isNotEmpty()
     } catch (t: Throwable) {
         logEvery("hbmcls", 60000L) { "$TAG: HighBrightnessModeController unavailable: " + t.message }
         false
@@ -2757,33 +2726,37 @@ object HdrBoostHook {
         0
     }
 
+    private fun readPlaybackState(rec: Any): Int {
+        // 标准 AOSP 中 MediaSessionRecord.mPlaybackState 是 PlaybackState 对象，部分 stub/ROM 为 Int
+        try {
+            val raw = XpHelpers.getObjectField(rec, "mPlaybackState")
+            when (raw) {
+                is Int -> return raw
+                null -> Unit
+                else -> {
+                    val st = XpHelpers.callMethod(raw, "getState") as? Int
+                    if (st != null) return st
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return try {
+            val st = XpHelpers.callMethod(rec, "getStateWithUpdatedPosition") ?: return -1
+            XpHelpers.callMethod(st, "getState") as? Int ?: -1
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
     private fun noteSession(rec: Any) {
         try {
             val pkg = XpHelpers.callMethod(rec, "getPackageName") as? String ?: return
-            var state = -1
-            try {
-                state = XpHelpers.getIntField(rec, "mPlaybackState")
-            } catch (_: Throwable) {
-                try {
-                    val st = XpHelpers.callMethod(rec, "getStateWithUpdatedPosition") ?: return
-                    state = XpHelpers.callMethod(st, "getState") as? Int ?: -1
-                } catch (_: Throwable) {
-                    return
-                }
-            }
+            val state = readPlaybackState(rec)
             if (state == PLAYBACK_PLAYING) {
                 if (playingPkgs.put(pkg, android.os.SystemClock.elapsedRealtime()) == null) recheckLifecycle(false)
             } else {
-                // 不是播放态：立刻清掉，而不是等超时
-                var st2 = state
-                if (st2 < 0) {
-                    try {
-                        val st = XpHelpers.callMethod(rec, "getStateWithUpdatedPosition") ?: return
-                        st2 = XpHelpers.callMethod(st, "getState") as? Int ?: -1
-                    } catch (_: Throwable) {
-                    }
-                }
-                if (st2 != PLAYBACK_PLAYING && playingPkgs.remove(pkg) != null) recheckLifecycle(true)
+                // 暂停或无法再确认播放状态时，清理旧记录。
+                if (playingPkgs.remove(pkg) != null) recheckLifecycle(true)
             }
         } catch (_: Throwable) {
         }
@@ -2855,8 +2828,11 @@ object HdrBoostHook {
     }
 
     private val HDR_META_RE = Regex("hdr metadata types=([0-9]+)")
-    /** HDR10/PQ 的 SF dataspace 头（Android 16 / ColorOS 平板实测：图层不带静态元数据，只换 dataspace） */
-    private const val HDR_DATASPACE_MARK = "dataspace=0x188a"
+    // 只认图层字段。BT2020 的 PQ/HLG 分全范围和限幅，另保留 ColorOS 实测的 0x188a 前缀。
+    private val HDR_DATASPACE_RE = Regex(
+        """\bdataspace\s*=\s*(?:(?:BT2020_(?:ITU_)?|DISPLAY_P3_)(?:PQ|HLG)|0x(?:0?9c6|0?a06|11c6|1206)0000|0x188a(?:[0-9a-f]{4})?)\b""",
+        RegexOption.IGNORE_CASE
+    )
     private val HDR_RATIO_RE = Regex("current hdr/sdr ratio=([0-9.]+)")
 
     private fun querySfLayerHdr(): Boolean? = try {
@@ -2881,8 +2857,8 @@ object HdrBoostHook {
                             }
                         }
                         // 有的机型（Android 16 / ColorOS 平板实测）图层不带静态 HDR 元数据，
-                        // HDR 内容只体现为 PQ/BT2020 dataspace 或 SF 自己的 hdr/sdr 比值。
-                        if (line.contains(HDR_DATASPACE_MARK)) {
+                        // HDR 内容只体现为 PQ/HLG dataspace 或 SF 自己的 hdr/sdr 比值。
+                        if (HDR_DATASPACE_RE.containsMatchIn(line)) {
                             hit.set(true)
                             break
                         }
@@ -2967,6 +2943,10 @@ object HdrBoostHook {
     }
 
     // ── D. HDR 信号：焦点窗口 / relayout / SurfaceFlinger ─────
+    private fun windowClient(args: Array<Any?>): Any? = args.firstOrNull { arg ->
+        arg != null && arg.javaClass.interfaces.any { it.name == "android.view.IWindow" }
+    } ?: args.getOrNull(1)
+
     private fun hookWindowManager(classLoader: ClassLoader): Int {
         var n = 0
         try {
@@ -2982,9 +2962,14 @@ object HdrBoostHook {
                     try {
                         val args = param.args
                         if (args.size < 6) return
-                        val client = args[1] ?: return
-                        val attrs = args[2] ?: return
-                        val vis = (args[5] as? Int) ?: -1
+                        val client = windowClient(args) ?: return
+                        // 部分签名在 IWindow 和 LayoutParams 之间还有 int seq。
+                        val attrsIdx = args.indexOfFirst {
+                            it?.javaClass?.name == "android.view.WindowManager" + D + "LayoutParams"
+                        }.takeIf { it >= 0 } ?: if (args[2] is Int) 3 else 2
+                        val attrs = args[attrsIdx] ?: return
+                        // attrs 后依次为 requestedWidth、requestedHeight 和 viewVisibility。
+                        val vis = args.getOrNull(attrsIdx + 3) as? Int ?: return
                         val cm = XpHelpers.callMethod(attrs, "getColorMode") as? Int ?: 0
                         val added = cm == COLOR_MODE_HDR && vis == 0
                         val changed = if (added) hdrWindows.add(client) else hdrWindows.remove(client)
@@ -2996,7 +2981,7 @@ object HdrBoostHook {
             })
             n += hookAll(cls, "removeWindow", object : XpHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val client = param.args.getOrNull(1) ?: return
+                    val client = windowClient(param.args) ?: return
                     if (hdrWindows.remove(client)) recheckLifecycle(true)
                 }
             })
@@ -3161,7 +3146,7 @@ object HdrBoostHook {
                         publishedNit = Float.NaN
                         publishedNitAt = 0L
                         restoreDisabledOutputs()
-                        SdrDimmer.update(colorExitActive(), sdrDimRatio(), collectSdrWindows())
+                        updateSdrDimming(colorExitActive())
                     } else {
                         watcherDisabled = false
                         if (!hdrOn) restoreDisabledOutputs()
@@ -3322,7 +3307,7 @@ object HdrBoostHook {
                         }
                         // 每轮都对一次 SDR 压暗：进入 HDR 那一刻厂商还没写回比值，
                         // 只在状态切换时调用会拿到 NaN，压暗永远不生效。
-                        SdrDimmer.update(!aospMode && (hdrOn || colorExitActive()), sdrDimRatio(), collectSdrWindows())
+                        updateSdrDimming(!aospMode && (hdrOn || colorExitActive()))
                     }
                 } catch (t: Throwable) {
                     logEvery("watchfail", 5000L) { "$TAG: watcher loop failed: " + t }

@@ -52,6 +52,8 @@ CASES = (
     "coloros_exit_setter_retry",
     "coloros_exit_sticky_zero_rates",
     "coloros_primary_routing",
+    "aosp_primary_routing",
+    "sf_dataspace",
     "coloros_exit_nan_timeout",
     "coloros_exit_new_generation",
     "media_exit_recheck",
